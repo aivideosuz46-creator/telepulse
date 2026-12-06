@@ -1,5 +1,9 @@
 # TelePulse
 
+[![PyPI version](https://img.shields.io/pypi/v/telepulse.svg)](https://pypi.org/project/telepulse/)
+[![Python versions](https://img.shields.io/pypi/pyversions/telepulse.svg)](https://pypi.org/project/telepulse/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/aivideosuz46-creator/telepulse/blob/main/LICENSE)
+
 **TelePulse** is a lightweight, zero-dependency Python toolkit providing memory-bounded **anti-flood rate limiting** and **generation-guarded scoped async timers** for Telegram bots (`aiogram`, `pyTelegramBotAPI`, `python-telegram-bot`, or custom webhook handlers).
 
 ## Why TelePulse?
