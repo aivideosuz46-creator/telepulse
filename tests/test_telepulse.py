@@ -1,79 +1,125 @@
 import asyncio
 import time
 import unittest
+from types import SimpleNamespace
 
-from telepulse import ScopedTimerManager, SlidingWindowLimiter, throttle
+from telepulse import (
+    LimitResult,
+    MultiTierLimiter,
+    ScopedTimerManager,
+    SlidingWindowLimiter,
+    throttle,
+)
 
 
 class TestSlidingWindowLimiter(unittest.TestCase):
-    def test_allows_within_limit_and_blocks_excess(self) -> None:
-        limiter = SlidingWindowLimiter(max_calls=2, period=1.0)
-        self.assertTrue(limiter.check("user_1").allowed)
-        self.assertTrue(limiter.check("user_1").allowed)
+    def test_basic_window_and_reset(self) -> None:
+        limiter = SlidingWindowLimiter(max_calls=2, period=0.2)
+        r1 = limiter.check(101)
+        r2 = limiter.check(101)
+        r3 = limiter.check(101)
 
-        blocked = limiter.check("user_1")
-        self.assertFalse(blocked.allowed)
-        self.assertGreater(blocked.retry_after, 0.0)
+        self.assertTrue(r1.allowed)
+        self.assertEqual(r1.remaining, 1)
+        self.assertTrue(r2.allowed)
+        self.assertEqual(r2.remaining, 0)
+        self.assertFalse(r3.allowed)
+        self.assertEqual(r3.violations, 1)
 
-    def test_recovers_after_window(self) -> None:
-        limiter = SlidingWindowLimiter(max_calls=1, period=0.05)
-        self.assertTrue(limiter.check(42).allowed)
-        self.assertFalse(limiter.check(42).allowed)
-        time.sleep(0.06)
-        self.assertTrue(limiter.check(42).allowed)
+        limiter.reset(101)
+        self.assertTrue(limiter.check(101).allowed)
 
-    def test_block_duration_penalty(self) -> None:
-        limiter = SlidingWindowLimiter(max_calls=1, period=0.05, block_duration=0.15)
-        self.assertTrue(limiter.check("u").allowed)
-        res = limiter.check("u")
-        self.assertFalse(res.allowed)
-        self.assertGreaterEqual(res.retry_after, 0.1)
+    def test_escalating_penalty(self) -> None:
+        limiter = SlidingWindowLimiter(
+            max_calls=1,
+            period=0.5,
+            block_duration=0.1,
+            penalty_multiplier=2.0,
+            max_block_duration=0.35,
+        )
+        self.assertTrue(limiter.check("u1").allowed)
 
+        v1 = limiter.check("u1")
+        self.assertFalse(v1.allowed)
+        self.assertEqual(v1.violations, 1)
+        self.assertAlmostEqual(v1.retry_after, 0.1, delta=0.03)
 
-class TestScopedTimerManager(unittest.IsolatedAsyncioTestCase):
-    async def test_timer_executes_and_replaces_previous_scope(self) -> None:
-        timers = ScopedTimerManager()
-        log: list[str] = []
-
-        async def record(label: str) -> None:
-            log.append(label)
-
-        timers.schedule("chat:100:round", 0.08, record, "stale_round")
-        await asyncio.sleep(0.02)
-        timers.schedule("chat:100:round", 0.05, record, "active_round")
-
-        await asyncio.sleep(0.09)
-        self.assertEqual(log, ["active_round"])
-
-    async def test_cancel_prevents_callback(self) -> None:
-        timers = ScopedTimerManager()
-        fired = False
-
-        async def trigger() -> None:
-            nonlocal fired
-            fired = True
-
-        timers.schedule("game:1", 0.05, trigger)
-        self.assertTrue(timers.is_active("game:1"))
-        self.assertTrue(timers.cancel("game:1"))
-        await asyncio.sleep(0.07)
-        self.assertFalse(fired)
+        time.sleep(0.12)
+        v2 = limiter.check("u1")
+        self.assertFalse(v2.allowed)
+        self.assertEqual(v2.violations, 2)
+        self.assertAlmostEqual(v2.retry_after, 0.2, delta=0.03)
 
 
-class TestThrottleDecorator(unittest.IsolatedAsyncioTestCase):
-    async def test_async_throttle_decorator(self) -> None:
-        calls = 0
+class TestMultiTierLimiter(unittest.TestCase):
+    def test_burst_and_sustained_tiers(self) -> None:
+        limiter = MultiTierLimiter(tiers=[(2, 0.1), (3, 1.0)])
+        self.assertTrue(limiter.check(1).allowed)
+        self.assertTrue(limiter.check(1).allowed)
+        # Burst limit (2 per 0.1s) hit
+        self.assertFalse(limiter.check(1).allowed)
 
-        @throttle(rate=2, per=1.0)
-        async def handle_click(user_id: int) -> str:
-            nonlocal calls
-            calls += 1
+        time.sleep(0.12)
+        # Burst recovered, 3rd call in 1.0s succeeds
+        self.assertTrue(limiter.check(1).allowed)
+        # Sustained limit (3 per 1.0s) hit
+        self.assertFalse(limiter.check(1).allowed)
+
+
+class TestThrottleDecorator(unittest.TestCase):
+    def test_sync_and_notify_once_per_block(self) -> None:
+        warnings: list[LimitResult] = []
+
+        @throttle(
+            rate=1,
+            per=0.5,
+            block_for=0.15,
+            on_limited=lambda msg, res: warnings.append(res),
+            notify_once_per_block=True,
+        )
+        def handler(msg: SimpleNamespace) -> str:
             return "ok"
 
-        self.assertEqual(await handle_click(777), "ok")
-        self.assertEqual(await handle_click(777), "ok")
-        self.assertIsNone(await handle_click(777))
-        self.assertEqual(calls, 2)
+        user_msg = SimpleNamespace(from_user=SimpleNamespace(id=77))
+        self.assertEqual(handler(user_msg), "ok")
+        self.assertIsNone(handler(user_msg))
+        self.assertIsNone(handler(user_msg))
+        self.assertEqual(len(warnings), 1)
+
+    def test_async_multitier_handler(self) -> None:
+        async def run() -> None:
+            @throttle(tiers=[(1, 0.1), (2, 1.0)])
+            async def cmd(uid: int) -> int:
+                return uid * 2
+
+            self.assertEqual(await cmd(5), 10)
+            self.assertIsNone(await cmd(5))
+            await asyncio.sleep(0.12)
+            self.assertEqual(await cmd(5), 10)
+
+        asyncio.run(run())
+
+
+class TestScopedTimerManager(unittest.TestCase):
+    def test_generation_guard_and_active_scopes(self) -> None:
+        async def run() -> None:
+            timers = ScopedTimerManager()
+            fired: list[str] = []
+
+            async def cb(label: str) -> None:
+                fired.append(label)
+
+            timers.schedule("room_1", 0.08, cb, "old")
+            self.assertEqual(timers.active_scopes(), ["room_1"])
+            self.assertEqual(len(timers), 1)
+
+            # Reschedule invalidates "old"
+            timers.schedule("room_1", 0.05, cb, "new")
+            await asyncio.sleep(0.11)
+            self.assertEqual(fired, ["new"])
+            self.assertEqual(len(timers), 0)
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Awaitable, Callable, Dict
+from typing import Any, Awaitable, Callable, Dict, List
 
 AsyncCallback = Callable[..., Awaitable[Any]]
 
@@ -65,6 +65,13 @@ class ScopedTimerManager:
         """Return True if `scope` currently has a pending timer."""
         task = self._tasks.get(scope)
         return task is not None and not task.done()
+
+    def active_scopes(self) -> List[str]:
+        """Return a list of scopes with currently pending timers."""
+        return [s for s, t in self._tasks.items() if not t.done()]
+
+    def __len__(self) -> int:
+        return len(self.active_scopes())
 
     def _cancel_task_only(self, scope: str) -> bool:
         task = self._tasks.pop(scope, None)
