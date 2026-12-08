@@ -1,64 +1,75 @@
 # TelePulse
 
 [![PyPI version](https://img.shields.io/pypi/v/telepulse.svg)](https://pypi.org/project/telepulse/)
-[![Python versions](https://img.shields.io/pypi/pyversions/telepulse.svg)](https://pypi.org/project/telepulse/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/aivideosuz46-creator/telepulse/blob/main/LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 
-**TelePulse** is a lightweight, zero-dependency Python toolkit providing memory-bounded **anti-flood rate limiting** and **generation-guarded scoped async timers** for Telegram bots (`aiogram`, `pyTelegramBotAPI`, `python-telegram-bot`, or custom webhook handlers).
-
-## Why TelePulse?
-
-Group and game Telegram bots frequently suffer from two reliability bottlenecks:
-1. **Button & Command Spam:** Users rapidly tapping inline buttons or spamming commands, triggering Telegram `429 Too Many Requests` errors or duplicate database writes.
-2. **Stale / Overlapping Timers:** Round or session timers that fire *after* a game has already restarted or ended, causing ghost notifications and race conditions.
-
-TelePulse solves both with pure Python standard library primitives (`time.monotonic`, `collections.deque`, `asyncio`).
+Zero-dependency rate-limiting, escalating cooldown, and generation-guarded scoped timer toolkit for Telegram bots (`aiogram`, `pyTelegramBotAPI`, `python-telegram-bot`).
 
 ## Installation
 
 ```bash
-pip install telepulse
+pip install --upgrade telepulse
 ```
+
+## Features in v0.2.0
+
+- **Sliding Window & Multi-Tier Rate Limiting:** Combine burst limits (e.g. 2 msgs/sec) with sustained limits (e.g. 15 msgs/min) via `MultiTierLimiter` or `@throttle(tiers=[...])`.
+- **Escalating Cooldown Penalties:** Automatically increase block duration on repeated spam (`penalty_multiplier=2.0`, `max_block_for=60.0`).
+- **Spam-Safe Warnings (`notify_once_per_block`):** Warn throttled users once per cooldown window instead of flooding the chat.
+- **Generation-Guarded Async Timers (`ScopedTimerManager`):** Prevent stale background timers from firing after a game phase or conversation state advances.
+- **Zero External Dependencies:** Built purely on Python standard library (`time.monotonic`, `collections.deque`, `asyncio`).
 
 ## Quick Start
 
-### 1. Anti-Flood Decorator (`@throttle`)
+### 1. Multi-Tier Rate Limiting & Escalating Cooldowns
 
 ```python
-from aiogram import Router, types
-from telepulse import LimitResult, throttle
+from telepulse import throttle
 
-router = Router()
-
-async def on_spam(message: types.Message, result: LimitResult) -> None:
-    await message.answer(f"Too fast! Try again in {result.retry_after}s.")
-
-@router.message()
-@throttle(rate=3, per=5.0, block_for=10.0, on_limited=on_spam)
-async def handle_message(message: types.Message) -> None:
-    await message.answer("Action accepted!")
+@throttle(
+    tiers=[(2, 1.0), (15, 60.0)],
+    block_for=3.0,
+    penalty_multiplier=2.0,
+    max_block_for=60.0,
+    notify_once_per_block=True,
+    on_limited=lambda msg, res: msg.answer(
+        f"Too fast! Try again in {res.retry_after:.1f}s (warning #{res.violations})."
+    ),
+)
+async def handle_message(message):
+    await message.answer("Processed!")
 ```
 
-### 2. Generation-Guarded Scoped Timers (`ScopedTimerManager`)
+### 2. Generation-Guarded Scoped Timers
 
 ```python
+import asyncio
 from telepulse import ScopedTimerManager
 
 timers = ScopedTimerManager()
 
-async def finish_round(chat_id: int, round_id: int) -> None:
-    print(f"Chat {chat_id}: Round {round_id} ended!")
+async def on_round_timeout(chat_id: int, round_num: int):
+    print(f"Chat {chat_id}: Round {round_num} ended!")
 
-timers.schedule("chat:-100123:round", 30.0, finish_round, -100123, 1)
-timers.schedule("chat:-100123:round", 30.0, finish_round, -100123, 2)
+async def main():
+    timers.schedule("room:42", 30.0, on_round_timeout, 42, 1)
+    timers.schedule("room:42", 10.0, on_round_timeout, 42, 2)
+    await asyncio.sleep(10.5)
+
+asyncio.run(main())
 ```
 
-## Running Tests
+## API Overview
 
-```bash
-PYTHONPATH=src python -m unittest discover -s tests -v
-```
+| Component | Purpose |
+| :--- | :--- |
+| `SlidingWindowLimiter` | Single-window rate limiter with optional escalating `block_duration` and `penalty_multiplier`. |
+| `MultiTierLimiter` | Combines multiple `(max_calls, period)` tiers (e.g. burst + sustained limits). |
+| `@throttle(...)` | Sync/async handler decorator with automatic user/chat ID extraction and `notify_once_per_block`. |
+| `ScopedTimerManager` | Cancellable, generation-guarded async timer scheduler (`schedule`, `cancel`, `active_scopes`). |
+| `LimitResult` | Immutable check result containing `.allowed`, `.retry_after`, `.remaining`, and `.violations`. |
 
 ## License
 
-MIT License — see [LICENSE](LICENSE) for details.
+MIT
